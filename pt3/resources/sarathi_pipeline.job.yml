@@ -1,0 +1,101 @@
+# Task 5 — Sarathi delivery pipeline (bundle job definition).
+#
+# Task chain (each task runs only if its upstream succeeded):
+#   ingest_events  ->  trusted_layer  ->  quality_check  ->  driver_history  ->  business_model
+#                                                                                       |
+#   audit_run (run_if ALL_DONE: records the run even when the quality gate stopped it) <-+
+#
+# Job parameters (delivered to every task notebook's widgets by exact name):
+#   catalog         - Unity Catalog to run in (default sarathi)
+#   reference_date  - as-at date for the business model's delivery-performance snapshot
+#   delivery_number - event delivery to process (1, 2, 3, ...)
+#
+# quality_check raises when unreadable + rejected events together exceed 2% of the
+# delivery's events, which stops the run before driver history and the business model.
+# Every task has a time limit and retries; tasks run on serverless job compute.
+
+resources:
+  jobs:
+    sarathi_pipeline:
+      name: sarathi_pipeline
+      description: >-
+        Sarathi delivery pipeline: event-delivery ingestion (bronze) -> trusted layer
+        (silver) -> 2% quality gate -> driver history (gold) -> business model (gold)
+        -> delivery audit (operation).
+      queue:
+        enabled: true
+      max_concurrent_runs: 1
+
+      parameters:
+        - name: catalog
+          default: sarathi
+        - name: reference_date
+          default: "2026-11-30"
+        - name: delivery_number
+          default: "1"
+
+      tasks:
+        # 1) stage the delivery's event file and ingest it into bronze.events
+        - task_key: ingest_events
+          notebook_task:
+            notebook_path: ../src/ingest_events.ipynb
+          timeout_seconds: 1800
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          retry_on_timeout: true
+
+        # 2) trusted layer: rebuild silver from bronze (Task 2 notebook)
+        - task_key: trusted_layer
+          depends_on:
+            - task_key: ingest_events
+          notebook_task:
+            notebook_path: /Workspace/Users/sakshijain.gdscpoornima@gmail.com/PT3/02_silver
+          timeout_seconds: 3600
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          retry_on_timeout: true
+
+        # 3) quality gate: stop the run if unreadable + rejected events exceed 2% of the delivery
+        - task_key: quality_check
+          depends_on:
+            - task_key: trusted_layer
+          notebook_task:
+            notebook_path: ../src/quality_check.ipynb
+          timeout_seconds: 900
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: true
+
+        # 4) driver history SCD2 dimension (Task 3 notebook; idempotent re-runs)
+        - task_key: driver_history
+          depends_on:
+            - task_key: quality_check
+          notebook_task:
+            notebook_path: /Workspace/Users/sakshijain.gdscpoornima@gmail.com/PT3/03_driver_history
+          timeout_seconds: 3600
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          retry_on_timeout: true
+
+        # 5) business model (Task 4 notebook; reads the catalog + reference_date widgets)
+        - task_key: business_model
+          depends_on:
+            - task_key: driver_history
+          notebook_task:
+            notebook_path: /Workspace/Users/sakshijain.gdscpoornima@gmail.com/PT3/04_gold_business_model
+          timeout_seconds: 3600
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          retry_on_timeout: true
+
+        # 6) audit: append delivery number, row counts and check result (even for stopped runs)
+        - task_key: audit_run
+          depends_on:
+            - task_key: business_model
+          run_if: ALL_DONE
+          notebook_task:
+            notebook_path: ../src/audit_run.ipynb
+          timeout_seconds: 900
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: true
